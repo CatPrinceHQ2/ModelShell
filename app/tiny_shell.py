@@ -197,9 +197,21 @@ def _danger_warning(line):
     return ""
 
 
+def _display_cwd():
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = os.environ.get("PWD", "?")
+    home = os.path.expanduser("~")
+    if home and (cwd == home or cwd.startswith(home + os.sep)):
+        return "~" + cwd[len(home):]
+    return cwd
+
+
 def styled_prompt():
     user = html.escape(os.environ.get("USER", "user"))
-    return HTML(f"<ansigreen>{user}</ansigreen>: ")
+    cwd = html.escape(_display_cwd())
+    return HTML(f"<ansigreen>{user}</ansigreen>:<ansiblue>{cwd}</ansiblue>: ")
 
 
 def _write_all(fd, data):

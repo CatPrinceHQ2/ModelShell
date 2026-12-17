@@ -12,6 +12,17 @@ from model import ShellModel
 
 HISTORY_LIMIT_BYTES = 256 * 1024
 HISTORY_LIMIT_LINES = 500
+SHELL_BUILTINS = {
+    ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "case",
+    "cd", "command", "compgen", "complete", "compopt", "continue", "coproc",
+    "declare", "dirs", "disown", "do", "done", "echo", "elif", "else", "enable",
+    "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi", "for",
+    "function", "getopts", "hash", "help", "history", "if", "in", "jobs", "kill",
+    "let", "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd",
+    "read", "readarray", "readonly", "return", "select", "set", "shift", "shopt",
+    "source", "suspend", "test", "then", "time", "times", "trap", "true", "type",
+    "typeset", "ulimit", "umask", "unalias", "unset", "until", "wait", "while",
+}
 
 
 def _argument_position(line):
@@ -236,7 +247,7 @@ class SuggestionEngine:
         if not match:
             return None
         before, word, tail = match.groups()
-        if "/" in word or word.startswith(("$", "~")):
+        if "/" in word or word.startswith(("$", "~")) or word in SHELL_BUILTINS:
             return None
         installed = set()
         for directory in os.environ.get("PATH", "").split(os.pathsep):
