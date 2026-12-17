@@ -2,6 +2,7 @@
 """Bash-backed interactive shell frontend with local model suggestions."""
 import asyncio
 import ctypes
+import fcntl
 import html
 import json
 import os
@@ -204,21 +205,62 @@ def styled_prompt():
 def _write_all(fd, data):
     view = memoryview(data)
     while view:
-        sent = os.write(fd, view)
-        view = view[sent:]
+        try:
+            sent = os.write(fd, view)
+            if sent == 0:
+                break
+            view = view[sent:]
+        except BlockingIOError:
+            select.select([], [fd], [], 0.1)
+        except InterruptedError:
+            continue
+
+
+def _marker_prefix_len(buf, marker):
+    """Return length of trailing bytes in buf that match a non-empty prefix of marker."""
+    if not buf or not marker:
+        return 0
+    search_start = max(0, len(buf) - len(marker) + 1)
+    pos = buf.rfind(marker[:1], search_start)
+    while pos >= 0:
+        if marker.startswith(buf[pos:]):
+            return len(buf) - pos
+        if pos == 0:
+            break
+        pos = buf.rfind(marker[:1], search_start, pos)
+    return 0
+
+
+def _sync_winsize(src_fd, dst_fd):
+    """Propagate terminal window dimensions from src_fd to dst_fd."""
+    try:
+        winsz = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, winsz)
+    except OSError:
+        pass
 
 
 def _read_until(fd, marker, show=True, collect=False):
     buf = bytearray()
+    max_keep = len(marker) + (65536 if show else 1048576)
     while True:
-        ready, _, _ = select.select([fd], [], [], 0.15)
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.15)
+        except InterruptedError:
+            continue
         if not ready:
             continue
         try:
             chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            continue
         except OSError:
+            if show and buf:
+                _write_all(1, bytes(buf))
             return bytes(buf), False
         if not chunk:
+            if show and buf:
+                _write_all(1, bytes(buf))
             return bytes(buf), False
         buf.extend(chunk)
         idx = buf.find(marker)
@@ -227,11 +269,14 @@ def _read_until(fd, marker, show=True, collect=False):
             if show and before:
                 _write_all(1, before)
             return before + after, True
-        if len(buf) > len(marker) + 65536:
-            # Preserve a possible marker prefix while streaming command output.
-            flush_len = len(buf) - len(marker)
-            if show:
+        if show:
+            keep = _marker_prefix_len(buf, marker)
+            flush_len = len(buf) - keep
+            if flush_len > 0:
                 _write_all(1, bytes(buf[:flush_len]))
+                del buf[:flush_len]
+        elif len(buf) > max_keep:
+            flush_len = len(buf) - len(marker)
             del buf[:flush_len]
 
 
@@ -246,10 +291,10 @@ def _read_state(fd):
     raw = data
     start = raw.find(STATE_TAG.encode())
     if start < 0:
-        return ok
+        return {"ok": ok, "histfile": ""}
     end = raw.find(STATE_END.encode(), start + len(STATE_TAG))
     if end < 0:
-        return ok
+        return {"ok": ok, "histfile": ""}
     payload = raw[start + len(STATE_TAG):end]
     cwd, sep, rest = payload.partition(b"\x1f")
     if sep:
@@ -463,21 +508,39 @@ async def _interactive_loop(fd, engine, feedback):
     )
 
     async def run_bridge():
-        old = termios.tcgetattr(0)
         try:
-            tty.setraw(0)
+            old = termios.tcgetattr(0)
+        except termios.error:
+            old = None
+        pending = bytearray()
+        try:
+            if old is not None:
+                tty.setraw(0)
             prompt_marker = PROMPT_TAG.encode()
-            pending = bytearray()
             while True:
-                ready, _, _ = select.select([0, fd], [], [], 0.05)
+                try:
+                    ready, _, _ = select.select([0, fd], [], [], 0.05)
+                except InterruptedError:
+                    continue
                 if 0 in ready:
-                    data = os.read(0, 4096)
-                    if not data:
+                    try:
+                        data = os.read(0, 4096)
+                    except BlockingIOError:
+                        data = None
+                    except OSError:
                         break
-                    _write_all(fd, data)
+                    if data == b"":
+                        break
+                    if data:
+                        try:
+                            _write_all(fd, data)
+                        except OSError:
+                            break
                 if fd in ready:
                     try:
                         chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
                     except OSError:
                         break
                     if not chunk:
@@ -486,15 +549,26 @@ async def _interactive_loop(fd, engine, feedback):
                     idx = pending.find(prompt_marker)
                     if idx >= 0:
                         visible = bytes(pending[:idx])
+                        pending.clear()
                         if visible:
                             _write_all(1, visible)
                         return True
-                    if len(pending) > len(prompt_marker):
-                        flush = len(pending) - len(prompt_marker)
+                    keep = _marker_prefix_len(pending, prompt_marker)
+                    flush = len(pending) - keep
+                    if flush > 0:
                         _write_all(1, bytes(pending[:flush]))
                         del pending[:flush]
         finally:
-            termios.tcsetattr(0, termios.TCSADRAIN, old)
+            if pending:
+                try:
+                    _write_all(1, bytes(pending))
+                except OSError:
+                    pass
+            if old is not None:
+                try:
+                    termios.tcsetattr(0, termios.TCSADRAIN, old)
+                except termios.error:
+                    pass
         return False
 
     while True:
@@ -521,7 +595,10 @@ async def _interactive_loop(fd, engine, feedback):
         _write_all(1, b"\r\n")
         engine.remember(line)
         _write_all(fd, line.encode("utf-8", "surrogateescape") + b"\n")
-        alive = await run_bridge()
+        try:
+            alive = await run_bridge()
+        except KeyboardInterrupt:
+            alive = True
         if not alive:
             break
         _write_all(1, b"\r\n")
@@ -582,6 +659,7 @@ def main():
     pid = None
     master = None
     switch_to_bash = False
+    prev_winch = None
     try:
         pid, master = pty.fork()
         if pid == 0:
@@ -597,11 +675,22 @@ def main():
             env["PS1"] = PROMPT_TAG
             os.execvpe("bash", ["bash", "--noprofile", "--noediting", "--rcfile", rc, "-i"], env)
         os.set_blocking(master, True)
+        _sync_winsize(0, master)
+        try:
+            prev_winch = signal.getsignal(signal.SIGWINCH)
+            signal.signal(signal.SIGWINCH, lambda signum, frame: _sync_winsize(0, master))
+        except (ValueError, OSError):
+            prev_winch = None
         _read_until(master, PROMPT_TAG.encode(), show=False)
         shell_state = _read_state(master)
         engine.set_history_file(shell_state.get("histfile", ""))
         switch_to_bash = asyncio.run(_interactive_loop(master, engine, feedback)) == "bash"
     finally:
+        if prev_winch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, prev_winch)
+            except (ValueError, OSError):
+                pass
         try:
             if master is not None:
                 os.close(master)
